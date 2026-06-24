@@ -1,0 +1,902 @@
+QSWAP LP Position Analytics - changeset vs core-main (2026-06-23)
+Modified files: src/contracts/Qswap.h , test/contract_qswap.cpp
+============================================================
+
+--- a/src/contracts/Qswap.h
++++ b/src/contracts/Qswap.h
+@@ -84,6 +84,8 @@
+ 		sint64 liquidity;
+ 		uint128 feeDebtX64;
+ 		uint64 accumulatedFee;
++		sint64 entryQu;        // + LP Position Analytics: cumulative QU deposited   (net of removes)
++		sint64 entryToken;     // + cumulative token deposited (net of removes)
+ 	};
+ 
+ 	struct StateData
+@@ -1223,9 +1225,13 @@
+ 
+ 			// permanently lock the first MINIMUM_LIQUIDITY tokens
+ 			locals.tmpLiquidity.liquidity = QSWAP_MIN_LIQUIDITY;
++			locals.tmpLiquidity.entryQu = 0;     // + lock record is not a deposit -> stays untracked
++			locals.tmpLiquidity.entryToken = 0;  // +
+ 			state.mut().mLiquidities.add(liquidityPov(locals.poolID, SELF, locals.r), locals.tmpLiquidity, 0);
+ 
+ 			locals.tmpLiquidity.liquidity = locals.increaseLiquidity - QSWAP_MIN_LIQUIDITY;
++			locals.tmpLiquidity.entryQu = locals.quTransferAmount;       // + cost basis = the deposit
++			locals.tmpLiquidity.entryToken = locals.assetTransferAmount; // +
+ 			state.mut().mLiquidities.add(liquidityPov(locals.poolID, qpi.invocator(), locals.r), locals.tmpLiquidity, 0);
+ 
+ 			output.quAmount = locals.quTransferAmount;
+@@ -1315,6 +1321,8 @@
+ 			{
+ 				locals.tmpLiquidity.liquidity = locals.increaseLiquidity;
+ 				locals.tmpLiquidity.feeDebtX64 = locals.poolBasicState.accFeePerLPX64;
++				locals.tmpLiquidity.entryQu = locals.quTransferAmount;       // + cost basis = the deposit
++				locals.tmpLiquidity.entryToken = locals.assetTransferAmount; // +
+ 				state.mut().mLiquidities.add(liquidityPov(locals.poolID, qpi.invocator(), locals.r), locals.tmpLiquidity, 0);
+ 			}
+ 			else
+@@ -1324,6 +1332,13 @@
+ 				locals.tmpLiquidity.accumulatedFee += locals.pendingFeeX64.high;
+ 				locals.tmpLiquidity.liquidity += locals.increaseLiquidity;
+ 				locals.tmpLiquidity.feeDebtX64 = locals.poolBasicState.accFeePerLPX64;
++				// F5 legacy guard: accrue entry only for already-tracked records. A pre-upgrade (legacy)
++				// record has entryQu==0 && entryToken==0; leaving it 0 keeps it honestly untracked (not partial).
++				if (locals.tmpLiquidity.entryQu != 0 || locals.tmpLiquidity.entryToken != 0)
++				{
++					locals.tmpLiquidity.entryQu += locals.quTransferAmount;
++					locals.tmpLiquidity.entryToken += locals.assetTransferAmount;
++				}
+ 				state.mut().mLiquidities.replace(locals.userLiquidityElementIndex, locals.tmpLiquidity);
+ 			}
+ 
+@@ -1365,6 +1380,8 @@
+ 		LiquidityInfo userLiquidity;
+ 		sint64 burnQuAmount;
+ 		sint64 burnAssetAmount;
++		sint64 lpBefore;       // + LP Position Analytics: liquidity before the burn
++		uint128 tmpEntry;      // +
+ 
+ 		uint32 i0;
+ 		uint128 pendingFeeX64;
+@@ -1472,6 +1489,7 @@
+ 
+ 		// modify invocator's liquidity info
+ 		locals.pendingFeeX64 = uint128(locals.userLiquidity.liquidity) * (locals.poolBasicState.accFeePerLPX64 - locals.userLiquidity.feeDebtX64);
++		locals.lpBefore = locals.userLiquidity.liquidity;   // + capture BEFORE the -= (for proportional entry reduction)
+ 		locals.userLiquidity.liquidity -= input.burnLiquidity;
+ 		if (locals.userLiquidity.liquidity == 0)
+ 		{
+@@ -1481,6 +1499,12 @@
+ 		{
+ 			locals.userLiquidity.accumulatedFee += locals.pendingFeeX64.high;
+ 			locals.userLiquidity.feeDebtX64 = locals.poolBasicState.accFeePerLPX64;
++			// + proportional entry reduction (preserves entry-per-LP = entry price). floor-div keeps a tracked
++			//   entry >= 1 while liquidity > 0, so it never spuriously drops to "untracked".
++			locals.tmpEntry = div(uint128(locals.userLiquidity.entryQu) * uint128(input.burnLiquidity), uint128(locals.lpBefore));
++			locals.userLiquidity.entryQu -= sint64(locals.tmpEntry.low);
++			locals.tmpEntry = div(uint128(locals.userLiquidity.entryToken) * uint128(input.burnLiquidity), uint128(locals.lpBefore));
++			locals.userLiquidity.entryToken -= sint64(locals.tmpEntry.low);
+ 			state.mut().mLiquidities.replace(locals.userLiquidityElementIndex, locals.userLiquidity);
+ 		}
+ 
+@@ -2361,6 +2385,204 @@
+ 		}
+ 	}
+ 
++	// ============================================================================
++	// LP Position Analytics getters (proposal) — read-only, function indices 9 & 10
++	// ============================================================================
++	struct GetPositionComposition_input
++	{
++		id assetIssuer;
++		uint64 assetName;
++		id account;
++	};
++	struct GetPositionComposition_output
++	{
++		sint64 positionQuSide;     // share of reservedQu     (QU; includes fees)
++		sint64 positionTokenSide;  // share of reservedAsset  (token units; includes fees)
++		uint64 earnedFeesQu;       // total earned fees        (QU)
++		sint64 feeQuSide;          // of which, fees, QU side  = earnedFeesQu / 2
++		sint64 feeTokenSide;       // of which, fees, token side at current price
++	};
++	struct GetPositionComposition_locals
++	{
++		id poolID, liqPov, r;
++		sint64 poolSlot, liqElementIndex, halfFee;
++		PoolBasicState pbs;
++		LiquidityInfo li;
++		uint128 pendingFeeX64;
++		uint64 earnedFeesQu;
++		FindPoolSlotReadOnly_input fsRoIn;
++		FindPoolSlotReadOnly_output fsRoOut;
++	};
++
++	PUBLIC_FUNCTION_WITH_LOCALS(GetPositionComposition)
++	{
++		output.positionQuSide = 0;
++		output.positionTokenSide = 0;
++		output.earnedFeesQu = 0;
++		output.feeQuSide = 0;
++		output.feeTokenSide = 0;
++
++		locals.poolID = input.assetIssuer;
++		locals.poolID.u64._3 = input.assetName;
++
++		locals.fsRoIn.assetIssuer = input.assetIssuer;
++		locals.fsRoIn.assetName = input.assetName;
++		CALL(FindPoolSlotReadOnly, locals.fsRoIn, locals.fsRoOut);
++		locals.poolSlot = locals.fsRoOut.poolSlot;
++		if (locals.poolSlot == NULL_INDEX)
++		{
++			return;
++		}
++		locals.pbs = state.get().mPoolBasicStates.get(locals.poolSlot);
++		if (locals.pbs.totalLiquidity == 0 || locals.pbs.reservedQuAmount == 0)
++		{
++			return;
++		}
++
++		locals.liqPov = liquidityPov(locals.poolID, input.account, locals.r);
++		locals.liqElementIndex = state.get().mLiquidities.headIndex(locals.liqPov, 0);
++		if (locals.liqElementIndex == NULL_INDEX)
++		{
++			return;
++		}
++		locals.li = state.get().mLiquidities.element(locals.liqElementIndex);
++
++		// position = share of each reserve (multiply-before-divide via uint128); ALREADY includes fees
++		output.positionQuSide = sint64(div(uint128(locals.li.liquidity) * uint128(locals.pbs.reservedQuAmount), uint128(locals.pbs.totalLiquidity)).low);
++		output.positionTokenSide = sint64(div(uint128(locals.li.liquidity) * uint128(locals.pbs.reservedAssetAmount), uint128(locals.pbs.totalLiquidity)).low);
++
++		// earned fees (identical formula to GetLiquidityOf)
++		locals.pendingFeeX64 = uint128(locals.li.liquidity) * (locals.pbs.accFeePerLPX64 - locals.li.feeDebtX64);
++		locals.earnedFeesQu = locals.li.accumulatedFee + locals.pendingFeeX64.high;
++		output.earnedFeesQu = locals.earnedFeesQu;
++
++		// "of which, fees" breakdown (NOT additive on top of the position)
++		locals.halfFee = sint64(div(uint128(locals.earnedFeesQu), uint128(2)).low);
++		output.feeQuSide = locals.halfFee;
++		output.feeTokenSide = sint64(div(uint128(locals.halfFee) * uint128(locals.pbs.reservedAssetAmount), uint128(locals.pbs.reservedQuAmount)).low);
++	}
++
++	struct GetPositionAnalytics_input
++	{
++		id assetIssuer;
++		uint64 assetName;
++		id account;
++	};
++	struct GetPositionAnalytics_output
++	{
++		sint64 entryQu;             // cumulative QU deposited    (cost basis)
++		sint64 entryToken;          // cumulative token deposited (cost basis)
++		sint64 currentValueQu;      // position value now, both sides, in QU
++		sint64 heldValueQu;         // value if the deposit had simply been HELD, at current price
++		sint64 netVsHoldQu;         // currentValueQu - heldValueQu  (signed; + ahead / - behind; fees INCLUDED)
++		sint64 netVsHoldTokenSide;  // same result, in token units
++		sint64 impLossPpm;          // pure IL, parts-per-million (signed, <= 0)
++		sint64 impLossQu;           // pure IL as a QU amount (signed, <= 0)
++		uint8  entryTracked;        // 1 = entry recorded; 0 = legacy pre-upgrade position
++	};
++	struct GetPositionAnalytics_locals
++	{
++		id poolID, liqPov, r;
++		sint64 poolSlot, liqElementIndex, positionQuSide, magnitude;
++		PoolBasicState pbs;
++		LiquidityInfo li;
++		sint64 rPpmS, oneM, sqrtR;
++		uint128 rNum2, rNum, rDen, rPpm, ilNum, prodTmp, yTmp, zTmp;
++		sint64 ilPpm;
++		FindPoolSlotReadOnly_input fsRoIn;
++		FindPoolSlotReadOnly_output fsRoOut;
++	};
++
++	PUBLIC_FUNCTION_WITH_LOCALS(GetPositionAnalytics)
++	{
++		output.entryQu = 0;
++		output.entryToken = 0;
++		output.currentValueQu = 0;
++		output.heldValueQu = 0;
++		output.netVsHoldQu = 0;
++		output.netVsHoldTokenSide = 0;
++		output.impLossPpm = 0;
++		output.impLossQu = 0;
++		output.entryTracked = 0;
++
++		locals.poolID = input.assetIssuer;
++		locals.poolID.u64._3 = input.assetName;
++
++		locals.fsRoIn.assetIssuer = input.assetIssuer;
++		locals.fsRoIn.assetName = input.assetName;
++		CALL(FindPoolSlotReadOnly, locals.fsRoIn, locals.fsRoOut);
++		locals.poolSlot = locals.fsRoOut.poolSlot;
++		if (locals.poolSlot == NULL_INDEX)
++		{
++			return;
++		}
++		locals.pbs = state.get().mPoolBasicStates.get(locals.poolSlot);
++		if (locals.pbs.totalLiquidity == 0 || locals.pbs.reservedAssetAmount == 0 || locals.pbs.reservedQuAmount == 0)
++		{
++			return;
++		}
++
++		locals.liqPov = liquidityPov(locals.poolID, input.account, locals.r);
++		locals.liqElementIndex = state.get().mLiquidities.headIndex(locals.liqPov, 0);
++		if (locals.liqElementIndex == NULL_INDEX)
++		{
++			return;
++		}
++		locals.li = state.get().mLiquidities.element(locals.liqElementIndex);
++
++		output.entryQu = locals.li.entryQu;
++		output.entryToken = locals.li.entryToken;
++
++		// current value (both sides) = 2 * QU side  [always meaningful]
++		locals.positionQuSide = sint64(div(uint128(locals.li.liquidity) * uint128(locals.pbs.reservedQuAmount), uint128(locals.pbs.totalLiquidity)).low);
++		output.currentValueQu = locals.positionQuSide * 2;
++
++		// F4 + F5: held/netVsHold/IL only meaningful once entry is tracked. Legacy (entry==0) -> leave them 0.
++		output.entryTracked = (output.entryQu > 0 && output.entryToken > 0) ? 1 : 0;
++		if (!output.entryTracked)
++		{
++			return;
++		}
++
++		// held value = entryQu + entryToken * price ; price = reservedQu / reservedAsset
++		output.heldValueQu = output.entryQu + sint64(div(uint128(output.entryToken) * uint128(locals.pbs.reservedQuAmount), uint128(locals.pbs.reservedAssetAmount)).low);
++
++		// net vs holding (fees included), in QU and mirrored in token units (sign-safe)
++		output.netVsHoldQu = output.currentValueQu - output.heldValueQu;
++		locals.magnitude = (output.netVsHoldQu < 0) ? -output.netVsHoldQu : output.netVsHoldQu;
++		locals.magnitude = sint64(div(uint128(locals.magnitude) * uint128(locals.pbs.reservedAssetAmount), uint128(locals.pbs.reservedQuAmount)).low);
++		output.netVsHoldTokenSide = (output.netVsHoldQu < 0) ? -locals.magnitude : locals.magnitude;
++
++		// ---- pure impermanent loss (ppm) ----  r_ppm = reservedQu*entryToken*1e6 / (reservedAsset*entryQu)
++		// F3: scale-first preserves precision; detect the x1e6 uint128 wrap and skip IL rather than emit garbage.
++		locals.rNum2 = uint128(locals.pbs.reservedQuAmount) * uint128(output.entryToken);
++		locals.rNum = locals.rNum2 * uint128(1000000);
++		if (div(locals.rNum, uint128(1000000)) != locals.rNum2)
++		{
++			return;
++		}
++		locals.rDen = uint128(locals.pbs.reservedAssetAmount) * uint128(output.entryQu);
++		locals.rPpm = div(locals.rNum, locals.rDen);
++		if (locals.rPpm.high != 0)
++		{
++			return;
++		}
++
++		locals.rPpmS = sint64(locals.rPpm.low);
++		locals.oneM = 1000000;
++		locals.sqrtR = sqrt(locals.rPpmS, locals.oneM, locals.prodTmp, locals.yTmp, locals.zTmp);   // floor(sqrt(r)*1e6)
++
++		// IL_ppm = 2*sqrtR*1e6 / (1e6 + r_ppm) - 1e6   (<= 0)
++		locals.ilNum = uint128(2) * uint128(locals.sqrtR) * uint128(1000000);
++		locals.ilPpm = sint64(div(locals.ilNum, uint128(1000000) + locals.rPpm).low) - 1000000;
++		output.impLossPpm = locals.ilPpm;
++
++		// impLossQu = heldValueQu * ilPpm / 1e6
++		locals.magnitude = (locals.ilPpm < 0) ? -locals.ilPpm : locals.ilPpm;
++		locals.magnitude = sint64(div(uint128(output.heldValueQu) * uint128(locals.magnitude), uint128(1000000)).low);
++		output.impLossQu = (locals.ilPpm < 0) ? -locals.magnitude : locals.magnitude;
++	}
++
+ 	REGISTER_USER_FUNCTIONS_AND_PROCEDURES()
+ 	{
+ 		// functions
+@@ -2372,6 +2594,8 @@
+ 		REGISTER_USER_FUNCTION(QuoteExactAssetInput, 6);
+ 		REGISTER_USER_FUNCTION(QuoteExactAssetOutput, 7);
+ 		REGISTER_USER_FUNCTION(InvestRewardsInfo, 8);
++		REGISTER_USER_FUNCTION(GetPositionComposition, 9);
++		REGISTER_USER_FUNCTION(GetPositionAnalytics, 10);
+ 
+ 		// procedure
+ 		REGISTER_USER_PROCEDURE(IssueAsset, 1);
+
+--- a/test/contract_qswap.cpp
++++ b/test/contract_qswap.cpp
+@@ -18,6 +18,8 @@
+ constexpr uint32 QUOTE_EXACT_ASSET_INPUT_IDX = 6;
+ constexpr uint32 QUOTE_EXACT_ASSET_OUTPUT_IDX = 7;
+ constexpr uint32 INVEST_REWARDS_INFO_IDX = 8;
++constexpr uint32 GET_POSITION_COMPOSITION_IDX = 9;
++constexpr uint32 GET_POSITION_ANALYTICS_IDX = 10;
+ //
+ constexpr uint32 ISSUE_ASSET_IDX = 1;
+ constexpr uint32 TRANSFER_SHARE_OWNERSHIP_AND_POSSESSION_IDX = 2;
+@@ -243,6 +245,22 @@
+ 		callFunction(QSWAP_CONTRACT_INDEX, QUOTE_EXACT_ASSET_OUTPUT_IDX, input, output);
+ 		return output;
+     }
++
++    QSWAP::GetPositionComposition_output getPositionComposition(const id& issuer, uint64 assetName, const id& account)
++    {
++		QSWAP::GetPositionComposition_input input{issuer, assetName, account};
++		QSWAP::GetPositionComposition_output output;
++		callFunction(QSWAP_CONTRACT_INDEX, GET_POSITION_COMPOSITION_IDX, input, output);
++		return output;
++    }
++
++    QSWAP::GetPositionAnalytics_output getPositionAnalytics(const id& issuer, uint64 assetName, const id& account)
++    {
++		QSWAP::GetPositionAnalytics_input input{issuer, assetName, account};
++		QSWAP::GetPositionAnalytics_output output;
++		callFunction(QSWAP_CONTRACT_INDEX, GET_POSITION_ANALYTICS_IDX, input, output);
++		return output;
++    }
+ };
+ 
+ TEST(ContractSwap, InvestRewardsInfoTest)
+@@ -810,4 +828,569 @@
+         EXPECT_EQ(output.quAmount, 0);
+         EXPECT_EQ(output.assetAmount, 0);
+     }
++}
++
++
++/* =====================================================================================
++ * LP Position Analytics (proposal) — entry tracking + getters (function indices 9 / 10)
++ * ===================================================================================== */
++
++// Tier 2 storage: entry == deposit on add; reduces proportionally on partial remove; gone on full exit.
++TEST(ContractSwap, PositionAnalytics_EntryTracking)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++
++    // initial mint: 200k QU + 100k asset
++    sint64 inputValue = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, inputValue);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, inputValue);
++
++    // entry == the deposit; position is tracked
++    QSWAP::GetPositionAnalytics_output a = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a.entryQu, 200 * 1000);
++    EXPECT_EQ(a.entryToken, 100 * 1000);
++    EXPECT_EQ(a.entryTracked, 1);
++    EXPECT_GT(a.currentValueQu, 0);
++
++    // partial remove of ~half the liquidity -> entry reduces ~proportionally, still tracked
++    QSWAP::GetLiquidityOf_output liq = qswap.getLiquidityOf({ issuer, assetName, issuer });
++    increaseEnergy(issuer, QSWAP_ADDITIONAL_FEE);
++    qswap.removeLiquidity(issuer, { issuer, assetName, liq.liquidity / 2, 0, 0 }, QSWAP_ADDITIONAL_FEE);
++
++    QSWAP::GetPositionAnalytics_output a2 = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a2.entryTracked, 1);
++    EXPECT_GE(a2.entryQu, 99 * 1000);     // ~half of 200k
++    EXPECT_LE(a2.entryQu, 101 * 1000);
++    EXPECT_GE(a2.entryToken, 49 * 1000);  // ~half of 100k
++    EXPECT_LE(a2.entryToken, 51 * 1000);
++
++    // full exit -> record removed -> getter reports untracked / zero
++    QSWAP::GetLiquidityOf_output liq2 = qswap.getLiquidityOf({ issuer, assetName, issuer });
++    increaseEnergy(issuer, QSWAP_ADDITIONAL_FEE);
++    qswap.removeLiquidity(issuer, { issuer, assetName, liq2.liquidity, 0, 0 }, QSWAP_ADDITIONAL_FEE);
++
++    QSWAP::GetPositionAnalytics_output a3 = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a3.entryTracked, 0);
++    EXPECT_EQ(a3.entryQu, 0);
++}
++
++// Tier 2 storage: a SECOND add ACCUMULATES entry (covers the existing-record += path / F5 guard taken-branch).
++TEST(ContractSwap, PositionAnalytics_EntryAccumulation)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++
++    // first add (initial mint): 200k QU + 100k asset -> entry = the deposit
++    sint64 add1 = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, add1);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, add1);
++    EXPECT_EQ(qswap.getPositionAnalytics(issuer, assetName, issuer).entryQu, 200 * 1000);
++
++    // second add at the SAME ratio -> existing-record replace path -> entry ACCUMULATES (+= deposit)
++    sint64 add2 = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, add2);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, add2);
++
++    QSWAP::GetPositionAnalytics_output a = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a.entryTracked, 1);
++    EXPECT_EQ(a.entryQu, 400 * 1000);     // 200k + 200k  (additive, not a reset)
++    EXPECT_EQ(a.entryToken, 200 * 1000);  // 100k + 100k
++}
++
++// Tier 1: composition = share of reserves (INCLUDES fees); the fee split is a subset, not additive.
++TEST(ContractSwap, PositionComposition_FeeSplit)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++    sint64 seed = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    // a swap accrues LP fees into accFeePerLPX64
++    id trader(9, 9, 9, 9);
++    sint64 swapIn = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(trader, swapIn);
++    qswap.swapExactQuForAsset(trader, { issuer, assetName, 0 }, swapIn);
++
++    QSWAP::GetPositionComposition_output c = qswap.getPositionComposition(issuer, assetName, issuer);
++    QSWAP::GetLiquidityOf_output liq = qswap.getLiquidityOf({ issuer, assetName, issuer });
++    QSWAP::GetPoolBasicState_output ps = qswap.getPoolBasicState(issuer, assetName);
++
++    // earned fees match the existing getter; QU/token fee split is earnedFeesQu / 2
++    EXPECT_GT(c.earnedFeesQu, 0u);
++    EXPECT_EQ(c.earnedFeesQu, liq.earnedFees);
++    EXPECT_EQ(c.feeQuSide, (sint64)(c.earnedFeesQu / 2));
++
++    // positionQuSide == the LP's share of reservedQu (this share ALREADY includes the fees)
++    sint64 expectedQuSide = sint64(div(uint128(liq.liquidity) * uint128(ps.reservedQuAmount), uint128(ps.totalLiquidity)).low);
++    EXPECT_EQ(c.positionQuSide, expectedQuSide);
++
++    // token side: positionTokenSide == the LP's share of reservedAsset
++    sint64 expectedTokenSide = sint64(div(uint128(liq.liquidity) * uint128(ps.reservedAssetAmount), uint128(ps.totalLiquidity)).low);
++    EXPECT_EQ(c.positionTokenSide, expectedTokenSide);
++    // feeTokenSide == the QU-side fee repriced into token units at the current price
++    EXPECT_EQ(c.feeTokenSide, sint64(div(uint128(c.feeQuSide) * uint128(ps.reservedAssetAmount), uint128(ps.reservedQuAmount)).low));
++
++    // fees are a SUBSET of the position value, never an additive bucket
++    EXPECT_LT((sint64)c.earnedFeesQu, c.positionQuSide);
++}
++
++// Tier 2: after a price move, held value + net-vs-hold + impermanent loss compute sanely.
++TEST(ContractSwap, PositionAnalytics_NetVsHold_and_IL)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++    // seed at price 10 : 1,000,000 QU + 100,000 asset
++    sint64 seed = 1000 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    // move the price up : swap a big chunk of QU in
++    id trader(9, 9, 9, 9);
++    sint64 swapIn = 500 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(trader, swapIn);
++    qswap.swapExactQuForAsset(trader, { issuer, assetName, 0 }, swapIn);
++
++    QSWAP::GetPositionAnalytics_output a = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    QSWAP::GetPoolBasicState_output ps = qswap.getPoolBasicState(issuer, assetName);
++
++    EXPECT_EQ(a.entryTracked, 1);
++    EXPECT_EQ(a.entryQu, 1000 * 1000);
++    EXPECT_EQ(a.entryToken, 100 * 1000);
++    EXPECT_GT(a.currentValueQu, 0);
++
++    // held value cross-check : entryQu + entryToken * (reservedQu / reservedAsset)
++    sint64 expectedHeld = a.entryQu + sint64(div(uint128(a.entryToken) * uint128(ps.reservedQuAmount), uint128(ps.reservedAssetAmount)).low);
++    EXPECT_EQ(a.heldValueQu, expectedHeld);
++
++    // net-vs-hold internally consistent
++    EXPECT_EQ(a.netVsHoldQu, a.currentValueQu - a.heldValueQu);
++
++    // impermanent loss is negative and within a sane band (0 .. -20%)
++    EXPECT_LT(a.impLossPpm, 0);
++    EXPECT_GT(a.impLossPpm, -200000);
++    EXPECT_LT(a.impLossQu, 0);
++
++    // economically load-bearing, and INDEPENDENT of the contract's own netVsHold/held formulas:
++    // a big one-sided price move leaves the LP behind simple holding (IL dwarfs the tiny swap fee)
++    EXPECT_GT(a.heldValueQu, a.currentValueQu);   // holding beat LPing here
++    EXPECT_LT(a.netVsHoldQu, 0);                   // ...so net-vs-hold is negative
++    EXPECT_LT(a.netVsHoldTokenSide, 0);            // and the same expressed in token units
++}
++
++// F5 : a legacy (pre-upgrade) position that TOPS UP must stay honestly untracked (no inflated net-vs-hold).
++TEST(ContractSwap, PositionAnalytics_F5_LegacyGuard)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++    sint64 seed = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    // sanity : starts tracked
++    EXPECT_EQ(qswap.getPositionAnalytics(issuer, assetName, issuer).entryTracked, 1);
++
++    // simulate a LEGACY (pre-upgrade) record : zero its entry fields directly in state
++    QswapChecker* s = qswap.getState();
++    id poolID = issuer;
++    poolID.u64._3 = assetName;
++    id pov = issuer;
++    pov.u64._0 ^= poolID.u64._0;
++    pov.u64._1 ^= poolID.u64._1;
++    pov.u64._2 ^= poolID.u64._2;
++    pov.u64._3 ^= poolID.u64._3;
++    sint64 idx = s->mLiquidities.headIndex(pov, 0);
++    EXPECT_NE(idx, NULL_INDEX);
++    QSWAP::LiquidityInfo li = s->mLiquidities.element(idx);
++    li.entryQu = 0;
++    li.entryToken = 0;
++    s->mLiquidities.replace(idx, li);
++
++    // now it reads as legacy / untracked
++    EXPECT_EQ(qswap.getPositionAnalytics(issuer, assetName, issuer).entryTracked, 0);
++
++    // TOP UP the legacy position. Without the F5 guard this would partially-track it and
++    // report a bogus "ahead of holding". With the guard it MUST stay untracked.
++    QSWAP::GetLiquidityOf_output preTopUp = qswap.getLiquidityOf({ issuer, assetName, issuer });
++    sint64 topUp = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, topUp);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, topUp);
++    // prove the top-up actually ran the existing-record (guarded) path, not a silent no-op
++    EXPECT_GT(qswap.getLiquidityOf({ issuer, assetName, issuer }).liquidity, preTopUp.liquidity);
++
++    QSWAP::GetPositionAnalytics_output a = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a.entryTracked, 0);     // F5 : stayed untracked
++    EXPECT_EQ(a.entryQu, 0);          // guard prevented accrual
++    EXPECT_EQ(a.entryToken, 0);
++    EXPECT_EQ(a.heldValueQu, 0);
++    EXPECT_EQ(a.netVsHoldQu, 0);      // NOT inflated
++    EXPECT_GT(a.currentValueQu, 0);   // currentValue still valid
++}
++
++// Tier 2, the OTHER direction (the headline GREEN state): a normal LP who JOINS an existing pool
++// (so it never absorbs the one-time MIN_LIQUIDITY creation lock) ends AHEAD of simply holding after
++// fee-generating round-trips that leave price ~entry. net-vs-hold must be POSITIVE in both QU and
++// token units -- the only place the suite asserts the positive branch.
++//   NB: measuring the *creator* here would (correctly) read slightly negative until fees clear the
++//   ~2000*sqrt(price) QU it forfeits to the SELF lock; a joiner isolates pure fees-vs-IL.
++TEST(ContractSwap, PositionAnalytics_NetVsHold_Positive)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    id lp2(5, 6, 7, 8);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++
++    // LP1 (issuer) creates + seeds the pool at price 10 and absorbs the MIN_LIQUIDITY lock
++    sint64 seed = 1000 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    // fund LP2 with asset, then LP2 JOINS the existing pool -> no lock dilution, clean fees-vs-IL
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    qswap.transferAsset(issuer, { issuer, assetName, lp2, 100 * 1000 });
++    sint64 seed2 = 1000 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(lp2, seed2);
++    qswap.addLiquidity(lp2, { issuer, assetName, 100 * 1000, 0, 0 }, seed2);
++    EXPECT_GT(qswap.getLiquidityOf({ issuer, assetName, lp2 }).liquidity, 0);  // lp2 really joined
++
++    // BALANCED round-trips: swap QU in -> get asset -> swap that exact asset straight back.
++    // price returns to ~entry each cycle while LP fees pile up in reserves.
++    id trader(9, 9, 9, 9);
++    for (int i = 0; i < 6; ++i)
++    {
++        sint64 quIn = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++        increaseEnergy(trader, quIn);
++        QSWAP::SwapExactQuForAsset_output s1 = qswap.swapExactQuForAsset(trader, { issuer, assetName, 0 }, quIn);
++        increaseEnergy(trader, QSWAP_ADDITIONAL_FEE);
++        qswap.swapExactAssetForQu(trader, { issuer, assetName, s1.assetAmountOut, 0 }, QSWAP_ADDITIONAL_FEE);
++    }
++
++    // measure LP2 (a normal joiner) -> ahead of holding, driven by fees not price
++    QSWAP::GetPositionAnalytics_output a = qswap.getPositionAnalytics(issuer, assetName, lp2);
++    EXPECT_EQ(a.entryTracked, 1);
++    EXPECT_GT(qswap.getPositionComposition(issuer, assetName, lp2).earnedFeesQu, 0u);  // fees really accrued
++    EXPECT_GT(a.impLossPpm, -5000);          // IL ~0 (|IL| < 0.5%): the gain is FEES, not a price bet
++    EXPECT_GT(a.currentValueQu, a.heldValueQu);  // ...so the position beat holding
++    EXPECT_GT(a.netVsHoldQu, 0);                 // POSITIVE branch (never asserted elsewhere)
++    EXPECT_GT(a.netVsHoldTokenSide, 0);          // ...and its sign-safe token mirror
++}
++
++// Tier 2, the DOWN move: token price FALLS vs QU. IL is symmetric (a down move costs vs holding
++// just like an up move), and with little fee offset the LP is BEHIND -> net-vs-hold NEGATIVE.
++// Proves the math + signs handle r < 1 (only r > 1 is exercised in NetVsHold_and_IL).
++TEST(ContractSwap, PositionAnalytics_PriceDown_IL)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++    // seed at price 10 : 1,000,000 QU + 100,000 asset
++    sint64 seed = 1000 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    // push price DOWN : swap a big chunk of ASSET in (issuer holds ~9.9M spare shares)
++    increaseEnergy(issuer, QSWAP_ADDITIONAL_FEE);
++    qswap.swapExactAssetForQu(issuer, { issuer, assetName, 60 * 1000, 0 }, QSWAP_ADDITIONAL_FEE);
++
++    QSWAP::GetPositionAnalytics_output a = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    QSWAP::GetPoolBasicState_output ps = qswap.getPoolBasicState(issuer, assetName);
++
++    EXPECT_EQ(a.entryTracked, 1);
++    EXPECT_EQ(a.entryQu, 1000 * 1000);
++    EXPECT_EQ(a.entryToken, 100 * 1000);
++
++    // price really fell : reservedQu/reservedAsset is now below the entry price of 10
++    EXPECT_LT(ps.reservedQuAmount / ps.reservedAssetAmount, 10);
++
++    // held-value cross-check holds in the down direction too
++    sint64 expectedHeld = a.entryQu + sint64(div(uint128(a.entryToken) * uint128(ps.reservedQuAmount), uint128(ps.reservedAssetAmount)).low);
++    EXPECT_EQ(a.heldValueQu, expectedHeld);
++
++    // IL <= 0 on the DOWN side as well, within a sane band
++    EXPECT_LT(a.impLossPpm, 0);
++    EXPECT_GT(a.impLossPpm, -200000);
++    EXPECT_LT(a.impLossQu, 0);
++
++    // LP behind holding (IL dwarfs the single swap fee) : net-vs-hold negative in both units
++    EXPECT_LT(a.netVsHoldQu, 0);
++    EXPECT_LT(a.netVsHoldTokenSide, 0);
++}
++
++// F5 follow-through: a legacy (zeroed-entry) position that FULLY exits and then re-enters becomes
++// a fresh TRACKED position (the promised path). Also proves composition stays valid on a legacy
++// record (Tier 1 never depends on entry).
++TEST(ContractSwap, PositionAnalytics_LegacyReentry)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++    sint64 seed = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    // make it legacy : zero the entry fields directly in state
++    QswapChecker* s = qswap.getState();
++    id poolID = issuer; poolID.u64._3 = assetName;
++    id pov = issuer;
++    pov.u64._0 ^= poolID.u64._0; pov.u64._1 ^= poolID.u64._1;
++    pov.u64._2 ^= poolID.u64._2; pov.u64._3 ^= poolID.u64._3;
++    sint64 idx = s->mLiquidities.headIndex(pov, 0);
++    EXPECT_NE(idx, NULL_INDEX);
++    QSWAP::LiquidityInfo li = s->mLiquidities.element(idx);
++    li.entryQu = 0; li.entryToken = 0;
++    s->mLiquidities.replace(idx, li);
++    EXPECT_EQ(qswap.getPositionAnalytics(issuer, assetName, issuer).entryTracked, 0);
++
++    // composition is STILL valid on a legacy record (it doesn't use entry)
++    QSWAP::GetPositionComposition_output cLegacy = qswap.getPositionComposition(issuer, assetName, issuer);
++    EXPECT_GT(cLegacy.positionQuSide, 0);
++    EXPECT_GT(cLegacy.positionTokenSide, 0);
++
++    // FULL exit : burn the entire user liquidity -> record (and its zeroed entry) is removed
++    QSWAP::GetLiquidityOf_output liq = qswap.getLiquidityOf({ issuer, assetName, issuer });
++    increaseEnergy(issuer, QSWAP_ADDITIONAL_FEE);
++    qswap.removeLiquidity(issuer, { issuer, assetName, liq.liquidity, 0, 0 }, QSWAP_ADDITIONAL_FEE);
++    QSWAP::GetPositionAnalytics_output gone = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(gone.entryTracked, 0);
++    EXPECT_EQ(gone.currentValueQu, 0);
++
++    // FRESH re-entry : a brand-new record gets entry = deposit -> tracked again
++    sint64 reseed = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, reseed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, reseed);
++    QSWAP::GetPositionAnalytics_output back = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(back.entryTracked, 1);          // legacy -> tracked after a clean exit + re-entry
++    EXPECT_GT(back.entryQu, 0);
++    EXPECT_GE(back.entryQu, 198 * 1000);      // ~200k (tiny ratio rounding off the min-liquidity lock)
++    EXPECT_LE(back.entryQu, 202 * 1000);
++    EXPECT_GT(back.entryToken, 0);
++}
++
++// Read-only getters must return CLEAN ZEROS (never garbage, never crash) for callers/pools that
++// don't exist : a non-existent pool, and a non-LP account inside a real pool. Covers both
++// NULL_INDEX early-returns (poolSlot and liqElementIndex) in idx 9 and idx 10.
++TEST(ContractSwap, Position_NonLpAndEmptyQueries)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    uint64 noPoolName = assetNameFromString("NOPOOL");
++    sint64 numberOfShares = 10000 * 1000;
++
++    // (a) nothing exists yet : analytics + composition on a non-existent pool -> all zeros
++    QSWAP::GetPositionAnalytics_output a0 = qswap.getPositionAnalytics(issuer, noPoolName, issuer);
++    EXPECT_EQ(a0.entryTracked, 0);
++    EXPECT_EQ(a0.entryQu, 0);
++    EXPECT_EQ(a0.currentValueQu, 0);
++    EXPECT_EQ(a0.netVsHoldQu, 0);
++    EXPECT_EQ(a0.impLossPpm, 0);
++    QSWAP::GetPositionComposition_output c0 = qswap.getPositionComposition(issuer, noPoolName, issuer);
++    EXPECT_EQ(c0.positionQuSide, 0);
++    EXPECT_EQ(c0.positionTokenSide, 0);
++    EXPECT_EQ(c0.earnedFeesQu, 0u);
++
++    // build a real pool with exactly one LP (issuer)
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++    sint64 seed = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    // (b) a stranger who never LP'd in this REAL pool -> all zeros, untracked, no crash
++    id stranger(7, 7, 7, 7);
++    QSWAP::GetPositionAnalytics_output a1 = qswap.getPositionAnalytics(issuer, assetName, stranger);
++    EXPECT_EQ(a1.entryTracked, 0);
++    EXPECT_EQ(a1.entryQu, 0);
++    EXPECT_EQ(a1.currentValueQu, 0);
++    EXPECT_EQ(a1.netVsHoldQu, 0);
++    QSWAP::GetPositionComposition_output c1 = qswap.getPositionComposition(issuer, assetName, stranger);
++    EXPECT_EQ(c1.positionQuSide, 0);
++    EXPECT_EQ(c1.positionTokenSide, 0);
++    EXPECT_EQ(c1.earnedFeesQu, 0u);
++
++    // positive control : the real LP in the same pool DOES read non-zero (we didn't just zero everything)
++    EXPECT_GT(qswap.getPositionComposition(issuer, assetName, issuer).positionQuSide, 0);
++}
++
++// Entry reduces proportionally across MULTIPLE sequential partial removes (not just one), stays
++// strictly positive, and preserves the 2:1 deposit ratio throughout (both sides scale together).
++TEST(ContractSwap, PositionAnalytics_MultiRemove)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 10000 * 1000;
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++    // deposit 200,000 QU : 100,000 token  (entry ratio 2 : 1)
++    sint64 seed = 200 * 1000 + QSWAP_ADDITIONAL_FEE;
++    increaseEnergy(issuer, seed);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, seed);
++
++    QSWAP::GetPositionAnalytics_output a0 = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a0.entryQu, 200 * 1000);
++    EXPECT_EQ(a0.entryToken, 100 * 1000);
++    sint64 liq0 = qswap.getLiquidityOf({ issuer, assetName, issuer }).liquidity;
++
++    // remove #1 : burn ~30% of liquidity
++    increaseEnergy(issuer, QSWAP_ADDITIONAL_FEE);
++    qswap.removeLiquidity(issuer, { issuer, assetName, liq0 * 3 / 10, 0, 0 }, QSWAP_ADDITIONAL_FEE);
++    QSWAP::GetPositionAnalytics_output a1 = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a1.entryTracked, 1);
++    EXPECT_LT(a1.entryQu, a0.entryQu);                 // strictly reduced
++    sint64 diff1 = a1.entryQu - 2 * a1.entryToken;     // 2:1 ratio preserved (within integer rounding)
++    EXPECT_GE(diff1, -2);
++    EXPECT_LE(diff1, 2);
++
++    // remove #2 : burn ~half of what remains
++    sint64 liq1 = qswap.getLiquidityOf({ issuer, assetName, issuer }).liquidity;
++    increaseEnergy(issuer, QSWAP_ADDITIONAL_FEE);
++    qswap.removeLiquidity(issuer, { issuer, assetName, liq1 / 2, 0, 0 }, QSWAP_ADDITIONAL_FEE);
++    QSWAP::GetPositionAnalytics_output a2 = qswap.getPositionAnalytics(issuer, assetName, issuer);
++    EXPECT_EQ(a2.entryTracked, 1);
++    EXPECT_LT(a2.entryQu, a1.entryQu);                 // reduced again
++    EXPECT_GT(a2.entryQu, 0);                          // still tracked, not floored to 0
++    sint64 diff2 = a2.entryQu - 2 * a2.entryToken;     // ratio still 2:1
++    EXPECT_GE(diff2, -2);
++    EXPECT_LE(diff2, 2);
++}
++
++// Property / invariant fuzz: a deterministic pseudo-random walk of add/remove/swap ops across many
++// price regimes (price driven up AND down, a position shrunk), asserting the analytics invariants that
++// must hold for EVERY reachable state. Not coverage-guided libFuzzer (the core rig doesn't wire that
++// up) -- a reproducible randomized harness inside gtest (fixed-seed LCG, no <random>, no clock).
++TEST(ContractSwap, PositionAnalytics_InvariantFuzz)
++{
++    ContractTestingQswap qswap;
++    id issuer(1, 2, 3, 4);
++    id lp2(5, 6, 7, 8);
++    id trader(9, 9, 9, 9);
++    uint64 assetName = assetNameFromString("QSWAP0");
++    sint64 numberOfShares = 100000 * 1000;   // ample asset to fund many asset-in swaps
++
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    EXPECT_EQ(qswap.issueAsset(issuer, { assetName, numberOfShares, 0, 0 }), numberOfShares);
++    increaseEnergy(issuer, QSWAP_CREATE_POOL_FEE);
++    EXPECT_TRUE(qswap.createPool(issuer, assetName));
++
++    // creator seeds the pool at price 5 (500k QU : 100k token)
++    increaseEnergy(issuer, 500 * 1000 + QSWAP_ADDITIONAL_FEE);
++    qswap.addLiquidity(issuer, { issuer, assetName, 100 * 1000, 0, 0 }, 500 * 1000 + QSWAP_ADDITIONAL_FEE);
++
++    // a second, non-creator LP so both a creator and a clean joiner are measured every step
++    increaseEnergy(issuer, QSWAP_ISSUE_ASSET_FEE);
++    qswap.transferAsset(issuer, { issuer, assetName, lp2, 50 * 1000 });
++    increaseEnergy(lp2, 250 * 1000 + QSWAP_ADDITIONAL_FEE);
++    qswap.addLiquidity(lp2, { issuer, assetName, 50 * 1000, 0, 0 }, 250 * 1000 + QSWAP_ADDITIONAL_FEE);
++
++    uint64 rng = 0x9E3779B97F4A7C15ULL;   // fixed seed -> fully reproducible
++    for (int step = 0; step < 30; ++step)
++    {
++        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
++        sint64 amt = 1000 + (sint64)((rng >> 33) % (200 * 1000));   // 1k .. ~201k
++        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
++        uint64 opSel = (rng >> 33) % 3;
++
++        if (opSel == 0)                 // swap QU in -> price UP
++        {
++            increaseEnergy(trader, amt + QSWAP_ADDITIONAL_FEE);
++            qswap.swapExactQuForAsset(trader, { issuer, assetName, 0 }, amt + QSWAP_ADDITIONAL_FEE);
++        }
++        else if (opSel == 1)            // swap asset in -> price DOWN (issuer holds spare shares)
++        {
++            increaseEnergy(issuer, QSWAP_ADDITIONAL_FEE);
++            qswap.swapExactAssetForQu(issuer, { issuer, assetName, amt, 0 }, QSWAP_ADDITIONAL_FEE);
++        }
++        else                            // shrink lp2's position (kept alive, > 4 units)
++        {
++            sint64 lq = qswap.getLiquidityOf({ issuer, assetName, lp2 }).liquidity;
++            if (lq > 4)
++            {
++                increaseEnergy(lp2, QSWAP_ADDITIONAL_FEE);
++                qswap.removeLiquidity(lp2, { issuer, assetName, lq / 4, 0, 0 }, QSWAP_ADDITIONAL_FEE);
++            }
++        }
++
++        // invariants that must hold for BOTH positions after every operation
++        for (int who = 0; who < 2; ++who)
++        {
++            id acct = (who == 0) ? issuer : lp2;
++            SCOPED_TRACE(testing::Message() << "step=" << step << " who=" << who << " op=" << opSel);
++            QSWAP::GetPositionAnalytics_output a = qswap.getPositionAnalytics(issuer, assetName, acct);
++            QSWAP::GetPositionComposition_output c = qswap.getPositionComposition(issuer, assetName, acct);
++
++            EXPECT_GE(a.entryQu, 0);                 // entry never negative
++            EXPECT_GE(a.entryToken, 0);
++            EXPECT_TRUE(a.entryTracked == 0 || a.entryTracked == 1);
++            EXPECT_GE(a.currentValueQu, 0);          // values never negative
++            EXPECT_GE(a.heldValueQu, 0);
++            EXPECT_GE(c.positionQuSide, 0);
++            EXPECT_GE(c.positionTokenSide, 0);
++            EXPECT_EQ(a.netVsHoldQu, a.currentValueQu - a.heldValueQu);   // exact self-consistency
++            EXPECT_LE(a.impLossPpm, 0);              // IL in [-100%,0] OR 0 (overflow-skip): never wrapped garbage
++            EXPECT_GE(a.impLossPpm, -1000000);
++            EXPECT_LE(a.impLossQu, 0);
++            if (a.netVsHoldQu > 0) EXPECT_GE(a.netVsHoldTokenSide, 0);   // token mirror tracks QU-side sign
++            if (a.netVsHoldQu < 0) EXPECT_LE(a.netVsHoldTokenSide, 0);
++        }
++    }
+ }
+\ No newline at end of file
